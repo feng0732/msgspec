@@ -69,6 +69,21 @@
 
 #include "atof_consts.h"
 
+/* Decimal exponent range covered by the Eisel-Lemire table
+ * (ms_atof_powers_of_10). These must stay in sync with
+ * scripts/generate_atof_consts.py and the bounds check in
+ * parse_number_inline in _core.c.
+ *
+ * Below MS_ATOF_TABLE_MIN_EXP even UINT64_MAX * 10**(-343) is smaller than
+ * half the smallest subnormal, so every nonzero mantissa rounds to zero.
+ * MS_ATOF_TABLE_MAX_EXP is the largest decimal exponent that can still
+ * correspond to a finite binary64 for a mantissa of at least 1:
+ * 10**308 <= DBL_MAX < 10**309. Results past the overflow boundary are
+ * detected in eisel_lemire and abort to the exact HPD fallback, which
+ * raises msgspec's "Number out of range" error. */
+#define MS_ATOF_TABLE_MIN_EXP (-342)
+#define MS_ATOF_TABLE_MAX_EXP 308
+
 typedef struct ms_uint128 {
     uint64_t lo;
     uint64_t hi;
@@ -144,12 +159,13 @@ eisel_lemire(uint64_t man, int32_t exp) {
      * https://nigeltao.github.io/blog/2020/eisel-lemire.html for a more
      * in-depth description of the algorithm */
 
-    /* Normalization. The table starts at decimal exponent -342, hence
-     * the index offset. 217706 / 2**16 approximates log2(10); over the
-     * table's range, (217706 * exp) >> 16 equals floor(log2(10**exp)).
-     * 1087 = 1023 (the binary64 exponent bias) + 64 (product scaling).
-     * generate_atof_consts.py checks the exponent formula for every row. */
-    const uint64_t* po10 = ms_atof_powers_of_10[exp + 342];
+    /* Normalization. The table starts at decimal exponent
+     * MS_ATOF_TABLE_MIN_EXP (-342), hence the index offset. 217706 / 2**16
+     * approximates log2(10); over the table's range, (217706 * exp) >> 16
+     * equals floor(log2(10**exp)). 1087 = 1023 (the binary64 exponent bias)
+     * + 64 (product scaling). generate_atof_consts.py checks the exponent
+     * formula for every row. */
+    const uint64_t* po10 = ms_atof_powers_of_10[exp - MS_ATOF_TABLE_MIN_EXP];
     uint32_t clz = ms_clzll(man);
     man <<= clz;
     int64_t ret_exp2 = (((217706 * exp) >> 16) + 1087) - (int64_t)clz;
@@ -227,6 +243,15 @@ eisel_lemire(uint64_t man, int32_t exp) {
 	if ((ret_mantissa >> 53) > 0) {
 		ret_mantissa >>= 1;
 		ret_exp2++;
+	}
+
+    /* The packed exponent field is the biased binary64 exponent. A field
+     * of 0x7FF means the rounded magnitude is infinity (or beyond the
+     * representable range); shifting ret_exp2 by 52 would also be invalid
+     * once it exceeds 2047. Abort to the exact HPD fallback, which raises
+     * msgspec's "Number out of range" error for overflow inputs. */
+	if (MS_UNLIKELY(ret_exp2 >= 0x07FF)) {
+		return -1;
 	}
 
     /* Construct final output */

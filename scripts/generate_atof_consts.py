@@ -58,10 +58,17 @@ def gen_row(e):
     return "{0x%s, 0x%s},  // 1e%-04d" % (h[16:], h[:16], e)
 
 
-# Keep these bounds in sync with parse_number_inline in src/msgspec/_core.c:
-# below -342 all uint64 mantissas round to zero; 288 keeps the fast path
-# below overflow. The table index in eisel_lemire is exp + 342.
-table_rows = [gen_row(e) for e in range(-342, 289)]
+# Keep these bounds in sync with parse_number_inline in src/msgspec/_core.c
+# and MS_ATOF_TABLE_MIN/MAX_EXP in src/msgspec/atof.h:
+# below -342 all uint64 mantissas round to zero. The upper bound 308 is
+# the largest decimal exponent that can still produce a finite binary64
+# when the mantissa is at least 1 (10**308 <= DBL_MAX < 10**309); the
+# Eisel-Lemire path detects the overflow boundary itself and aborts to the
+# exact fallback, which reports "Number out of range". The table index in
+# eisel_lemire is exp - MS_ATOF_TABLE_MIN_EXP.
+TABLE_MIN_EXP = -342
+TABLE_MAX_EXP = 308
+table_rows = [gen_row(e) for e in range(TABLE_MIN_EXP, TABLE_MAX_EXP + 1)]
 
 f64_powers = [f"1e{i}" for i in range(23)]
 

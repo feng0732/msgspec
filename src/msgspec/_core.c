@@ -12795,13 +12795,17 @@ end_parsing:
         return json_float_hook((char *)start, p - start, path, float_hook);
     }
     else {
-        /* These bounds match the table in scripts/generate_atof_consts.py.
-         * Below -342, even UINT64_MAX * 10**-343 < 2**-1075 (half the
-         * smallest subnormal), so no nonzero result is lost from this path.
-         * The existing upper bound 288 is conservative: even
-         * UINT64_MAX * 10**288 is finite. Larger exponents still use the
-         * exact fallback, which also handles overflow. */
-        if (MS_UNLIKELY(exponent > 288 || exponent < -342)) {
+        /* The exponent range matches the table in
+         * scripts/generate_atof_consts.py (MS_ATOF_TABLE_MIN/MAX_EXP in
+         * atof.h). Below -342, even UINT64_MAX * 10**-343 < 2**-1075
+         * (half the smallest subnormal), so no nonzero result is lost from
+         * this path. The upper bound 308 covers every decimal input that can
+         * round to a finite binary64 with a nonzero mantissa (10**308 <=
+         * DBL_MAX < 10**309); eisel_lemire detects the overflow boundary
+         * and returns -1, routing overflow inputs through the exact fallback
+         * below, which raises "Number out of range". Exponents outside the
+         * table range also use the exact fallback. */
+        if (MS_UNLIKELY(exponent > MS_ATOF_TABLE_MAX_EXP || exponent < MS_ATOF_TABLE_MIN_EXP)) {
             /* Exponent is out of bounds */
             goto fallback;
         }

@@ -3,7 +3,7 @@
 #ifndef MSGSPEC_ATOF_CONSTS_H
 #define MSGSPEC_ATOF_CONSTS_H
 
-static const uint64_t ms_atof_powers_of_10[631][2] = {
+static const uint64_t ms_atof_powers_of_10[651][2] = {
 {0x113faa2906a13b3f, 0xeef453d6923bd65a},  // 1e-342
 {0x4ac7ca59a424c507, 0x9558b4661b6565f8},  // 1e-341
 {0x5d79bcf00d2df649, 0xbaaee17fa23ebf76},  // 1e-340
@@ -635,6 +635,26 @@ static const uint64_t ms_atof_powers_of_10[631][2] = {
 {0x49ed8eabcccc485d, 0x867f59a9d4bed6c0},  // 1e286 
 {0x5c68f256bfff5a74, 0xa81f301449ee8c70},  // 1e287 
 {0x73832eec6fff3111, 0xd226fc195c6a2f8c},  // 1e288 
+{0xc831fd53c5ff7eab, 0x83585d8fd9c25db7},  // 1e289 
+{0xba3e7ca8b77f5e55, 0xa42e74f3d032f525},  // 1e290 
+{0x28ce1bd2e55f35eb, 0xcd3a1230c43fb26f},  // 1e291 
+{0x7980d163cf5b81b3, 0x80444b5e7aa7cf85},  // 1e292 
+{0xd7e105bcc332621f, 0xa0555e361951c366},  // 1e293 
+{0x8dd9472bf3fefaa7, 0xc86ab5c39fa63440},  // 1e294 
+{0xb14f98f6f0feb951, 0xfa856334878fc150},  // 1e295 
+{0x6ed1bf9a569f33d3, 0x9c935e00d4b9d8d2},  // 1e296 
+{0x0a862f80ec4700c8, 0xc3b8358109e84f07},  // 1e297 
+{0xcd27bb612758c0fa, 0xf4a642e14c6262c8},  // 1e298 
+{0x8038d51cb897789c, 0x98e7e9cccfbd7dbd},  // 1e299 
+{0xe0470a63e6bd56c3, 0xbf21e44003acdd2c},  // 1e300 
+{0x1858ccfce06cac74, 0xeeea5d5004981478},  // 1e301 
+{0x0f37801e0c43ebc8, 0x95527a5202df0ccb},  // 1e302 
+{0xd30560258f54e6ba, 0xbaa718e68396cffd},  // 1e303 
+{0x47c6b82ef32a2069, 0xe950df20247c83fd},  // 1e304 
+{0x4cdc331d57fa5441, 0x91d28b7416cdd27e},  // 1e305 
+{0xe0133fe4adf8e952, 0xb6472e511c81471d},  // 1e306 
+{0x58180fddd97723a6, 0xe3d8f9e563a198e5},  // 1e307 
+{0x570f09eaa7ea7648, 0x8e679c2f5e44ff8f},  // 1e308 
 };
 
 static const double ms_atof_f64_powers_of_10[23] = {
