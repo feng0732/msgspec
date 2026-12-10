@@ -2294,6 +2294,42 @@ class TestStruct:
         res = convert(msg, self.Account, from_attributes=from_attributes)
         assert res == self.Account(first="alice", last="munro", age=91)
 
+    def test_wide_struct_out_of_order_fields(self):
+        """Structs with many fields use a hash table for field lookup;
+        check that out-of-order fields decode correctly"""
+        cls = msgspec.defstruct("Wide", [(f"f{i}", int) for i in range(32)])
+        fields = {f"f{i}": i for i in range(32)}
+        reversed_fields = {f: fields[f] for f in reversed(list(fields))}
+        for msg in [fields, reversed_fields]:
+            assert convert(msg, cls) == cls(**fields)
+
+    def test_wide_struct_unknown_fields(self):
+        cls = msgspec.defstruct(
+            "WideForbid",
+            [(f"f{i}", int) for i in range(32)],
+            forbid_unknown_fields=True,
+        )
+        fields = {f"f{i}": i for i in range(32)}
+        assert convert(fields, cls) == cls(**fields)
+        with pytest.raises(ValidationError, match="unknown field `z`"):
+            convert({**fields, "z": 1}, cls)
+
+    def test_wide_struct_tagged(self):
+        cls = msgspec.defstruct(
+            "WideTagged",
+            [(f"f{i}", int) for i in range(32)],
+            tag="wide",
+        )
+        fields = {f"f{i}": i for i in range(32)}
+        # Tag field first and last
+        for msg in [
+            dict({"type": "wide"}, **fields),
+            dict(**fields, type="wide"),
+        ]:
+            assert convert(msg, cls) == cls(**fields)
+        with pytest.raises(ValidationError, match="Invalid value 'nope'"):
+            convert(dict({"type": "nope"}, **fields), cls)
+
     @mapcls_from_attributes_and_array_like
     def test_struct_gc_maybe_untracked_on_decode(
         self, mapcls, from_attributes, array_like

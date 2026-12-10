@@ -3065,12 +3065,20 @@ typedef struct {
 struct StructInfo;
 
 typedef struct {
+    const char *key;    /* Borrowed UTF-8 buffer of the field name */
+    Py_ssize_t key_size;
+    Py_ssize_t index;   /* Field index, or -2 for the tag field */
+} StructFieldLookupEntry;
+
+typedef struct {
     PyHeapTypeObject base;
     PyObject *struct_fields;
     PyObject *struct_defaults;
     Py_ssize_t *struct_offsets;
     PyObject *struct_encode_fields;
     struct StructInfo *struct_info;
+    StructFieldLookupEntry *struct_field_lookup;  /* Hash table or NULL */
+    Py_ssize_t struct_field_lookup_mask;
     Py_ssize_t nkwonly;
     Py_ssize_t n_trailing_defaults;
     PyObject *struct_tag_field;  /* str or NULL */
@@ -5734,6 +5742,93 @@ StructMeta_get_field_name(PyObject *self, Py_ssize_t field_index) {
     );
 }
 
+/* Structs with at least this many fields get a hash table mapping field
+ * names to field indices, avoiding an O(n) linear scan (and thus O(n^2)
+ * total decode time) when fields arrive out of order. Smaller structs use
+ * a linear scan with a position hint, which is faster at these sizes. */
+#define STRUCT_FIELD_LOOKUP_THRESHOLD 16
+
+static void
+struct_field_lookup_insert(
+    StructFieldLookupEntry *table, size_t mask,
+    const char *key, Py_ssize_t key_size, Py_ssize_t index
+) {
+    size_t i = murmur2(key, key_size) & mask;
+    while (table[i].key != NULL) {
+        i = (i + 1) & mask;
+    }
+    table[i].key = key;
+    table[i].key_size = key_size;
+    table[i].index = index;
+}
+
+/* Build a hash table mapping encoded field names to field indices for a
+ * wide struct. The table holds borrowed references to the UTF-8 buffers of
+ * `struct_encode_fields` (and `struct_tag_field`), which are owned by the
+ * class and outlive the table. Returns 0 on success, -1 on error. */
+static int
+structmeta_construct_field_lookup(StructMetaObject *cls) {
+    cls->struct_field_lookup = NULL;
+    cls->struct_field_lookup_mask = 0;
+
+    Py_ssize_t nfields = PyTuple_GET_SIZE(cls->struct_encode_fields);
+    if (nfields < STRUCT_FIELD_LOOKUP_THRESHOLD) return 0;
+
+    Py_ssize_t nentries = nfields + (cls->struct_tag_field != NULL);
+    size_t needed = ((size_t)nentries * 4) / 3;
+    size_t size = 32;
+    while (size < needed) {
+        size <<= 1;
+    }
+
+    StructFieldLookupEntry *table = PyMem_Malloc(size * sizeof(StructFieldLookupEntry));
+    if (table == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (size_t i = 0; i < size; i++) {
+        table[i].key = NULL;
+    }
+    size_t mask = size - 1;
+
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        Py_ssize_t key_size;
+        const char *key = unicode_str_and_size(
+            PyTuple_GET_ITEM(cls->struct_encode_fields, i), &key_size
+        );
+        if (key == NULL) goto error;
+        struct_field_lookup_insert(table, mask, key, key_size, i);
+    }
+
+    /* Also map the tag field (if present) to -2, unless it shadows an
+     * actual field name (fields take precedence, matching the linear scan) */
+    if (cls->struct_tag_field != NULL) {
+        Py_ssize_t key_size;
+        const char *key = unicode_str_and_size(cls->struct_tag_field, &key_size);
+        if (key == NULL) goto error;
+        size_t i = murmur2(key, key_size) & mask;
+        while (table[i].key != NULL) {
+            if (table[i].key_size == key_size && memcmp(table[i].key, key, key_size) == 0) {
+                /* Tag field name matches a field name; don't add it */
+                goto done;
+            }
+            i = (i + 1) & mask;
+        }
+        table[i].key = key;
+        table[i].key_size = key_size;
+        table[i].index = -2;
+    }
+
+done:
+    cls->struct_field_lookup = table;
+    cls->struct_field_lookup_mask = (Py_ssize_t)mask;
+    return 0;
+
+error:
+    PyMem_Free(table);
+    return -1;
+}
+
 static MS_INLINE Py_ssize_t
 StructMeta_get_field_index(
     StructMetaObject *self, const char * key, Py_ssize_t key_size, Py_ssize_t *pos
@@ -5741,6 +5836,36 @@ StructMeta_get_field_index(
     const char *field;
     Py_ssize_t nfields, field_size, i, offset = *pos;
     nfields = PyTuple_GET_SIZE(self->struct_encode_fields);
+
+    if (MS_UNLIKELY(self->struct_field_lookup != NULL)) {
+        /* Wide struct: check the expected next position first (keeps
+         * in-order fields on the fast path), then fall back to a hash
+         * table lookup so out-of-order fields stay O(1). */
+        if (offset < nfields) {
+            field = unicode_str_and_size_nocheck(
+                PyTuple_GET_ITEM(self->struct_encode_fields, offset), &field_size
+            );
+            if (key_size == field_size && memcmp(key, field, key_size) == 0) {
+                *pos = offset < (nfields - 1) ? (offset + 1) : 0;
+                return offset;
+            }
+        }
+        StructFieldLookupEntry *table = self->struct_field_lookup;
+        size_t mask = (size_t)self->struct_field_lookup_mask;
+        size_t hi = murmur2(key, key_size) & mask;
+        while (true) {
+            StructFieldLookupEntry *entry = &table[hi];
+            if (entry->key == NULL) return -1;
+            if (entry->key_size == key_size && memcmp(entry->key, key, key_size) == 0) {
+                if (entry->index >= 0) {
+                    *pos = entry->index < (nfields - 1) ? (entry->index + 1) : 0;
+                }
+                return entry->index;
+            }
+            hi = (hi + 1) & mask;
+        }
+    }
+
     for (i = offset; i < nfields; i++) {
         field = unicode_str_and_size_nocheck(
             PyTuple_GET_ITEM(self->struct_encode_fields, i), &field_size
@@ -6983,6 +7108,9 @@ StructMeta_new_inner(
     cls->omit_defaults = info.omit_defaults;
     cls->forbid_unknown_fields = info.forbid_unknown_fields;
 
+    /* Build a field-name lookup table for wide structs */
+    if (structmeta_construct_field_lookup(cls) < 0) goto cleanup;
+
     ok = true;
 
 cleanup:
@@ -7409,6 +7537,11 @@ StructMeta_clear(StructMetaObject *self)
     if (self->struct_offsets != NULL) {
         PyMem_Free(self->struct_offsets);
         self->struct_offsets = NULL;
+    }
+    if (self->struct_field_lookup != NULL) {
+        PyMem_Free(self->struct_field_lookup);
+        self->struct_field_lookup = NULL;
+        self->struct_field_lookup_mask = 0;
     }
     return PyType_Type.tp_clear((PyObject *)self);
 }

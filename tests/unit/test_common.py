@@ -1279,6 +1279,115 @@ def test_resolving_a_union_does_not_leak_its_args(member, other):
     assert sys.getrefcount(member) == before
 
 
+class TestStructWideFieldLookup:
+    """Structs with many fields use a hash table to map field names to
+    indices when decoding. These tests check that decoding semantics are
+    preserved for such structs."""
+
+    @pytest.fixture
+    def wide_cls(self):
+        return msgspec.defstruct("Wide", [(f"f{i}", int) for i in range(32)])
+
+    def test_wide_struct_out_of_order_fields(self, proto, wide_cls):
+        fields = [f"f{i}" for i in range(32)]
+        for order in [list(reversed(fields)), sorted(fields, key=lambda x: -len(x))]:
+            msg = proto.encode({f: i for i, f in enumerate(order)})
+            res = proto.decode(msg, type=wide_cls)
+            assert res == wide_cls(**{f: i for i, f in enumerate(order)})
+
+    def test_wide_struct_missing_and_default_fields(self, proto):
+        cls = msgspec.defstruct(
+            "WideDefaults",
+            [("a", int), ("b", int, 1)]
+            + [(f"f{i}", int, -1) for i in range(32)],
+        )
+        res = proto.decode(proto.encode({"b": 2, "a": 3}), type=cls)
+        assert res.a == 3
+        assert res.b == 2
+        assert res.f0 == res.f31 == -1
+
+    def test_wide_struct_unknown_fields_ignored(self, proto, wide_cls):
+        fields = {f"f{i}": i for i in range(32)}
+        msg = proto.encode({"unknown1": 1, **fields, "unknown2": 2})
+        res = proto.decode(msg, type=wide_cls)
+        assert res == wide_cls(**fields)
+
+    def test_wide_struct_forbid_unknown_fields(self, proto):
+        cls = msgspec.defstruct(
+            "WideForbid",
+            [(f"f{i}", int) for i in range(32)],
+            forbid_unknown_fields=True,
+        )
+        good = proto.encode({f"f{i}": i for i in range(32)})
+        assert proto.decode(good, type=cls) == cls(**{f"f{i}": i for i in range(32)})
+
+        bad = proto.encode({"f0": 1, "z": 2})
+        with pytest.raises(ValidationError, match="Object contains unknown field `z`"):
+            proto.decode(bad, type=cls)
+
+    def test_wide_struct_duplicate_fields(self, proto, wide_cls):
+        pairs = [(f"f{i}", i) for i in range(32)] + [("f0", 100)]
+        if proto is msgspec.json:
+            msg = (
+                "{"
+                + ",".join(f'"{k}":{v}' for k, v in pairs)
+                + "}"
+            ).encode()
+        else:
+            msg = b"\xde\x00\x21" + b"".join(
+                proto.encode(k) + proto.encode(v) for k, v in pairs
+            )
+        res = proto.decode(msg, type=wide_cls)
+        sol = wide_cls(**{f"f{i}": i for i in range(32)})
+        sol.f0 = 100
+        assert res == sol
+
+    def test_wide_struct_tagged(self, proto):
+        cls = msgspec.defstruct(
+            "WideTagged",
+            [(f"f{i}", int) for i in range(32)],
+            tag="wide",
+        )
+        # Tag field first
+        msg1 = proto.encode(dict({"type": "wide"}, **{f"f{i}": i for i in range(32)}))
+        # Tag field last
+        msg2 = proto.encode(dict({f"f{i}": i for i in range(32)}, type="wide"))
+        for msg in [msg1, msg2]:
+            res = proto.decode(msg, type=cls)
+            assert res == cls(**{f"f{i}": i for i in range(32)})
+
+        # Wrong tag value errors
+        bad = proto.encode(dict({"type": "nope"}, **{f"f{i}": i for i in range(32)}))
+        with pytest.raises(ValidationError, match="Invalid value 'nope'"):
+            proto.decode(bad, type=cls)
+
+    def test_wide_struct_nonascii_field_names(self, proto):
+        cls = msgspec.defstruct(
+            "WideNonAscii",
+            [("fíeld0", int), ("fïeld1", int)]
+            + [(f"f{i}", int) for i in range(2, 32)],
+        )
+        fields = {f"f{i}": i for i in range(2, 32)}
+        fields["fíeld0"] = 0
+        fields["fïeld1"] = 1
+        msg = proto.encode(fields)
+        res = proto.decode(msg, type=cls)
+        assert res == cls(**fields)
+
+    def test_wide_struct_freed(self):
+        """Deleting a wide struct class cleans up without errors"""
+        cls = msgspec.defstruct("WideFreed", [(f"f{i}", int) for i in range(32)])
+        ref = weakref.ref(cls)
+        fields = {f"f{i}": i for i in range(32)}
+        dec = msgspec.json.Decoder(cls)
+        msg = msgspec.json.encode(fields)
+        assert dec.decode(msg) == cls(**fields)
+        del cls
+        del dec
+        gc.collect()
+        assert ref() is None
+
+
 class TestStructUnion:
     def test_err_union_struct_mix_array_like(self, proto):
         class Test1(Struct, tag=True, array_like=True):
