@@ -41,9 +41,26 @@
     #define OPT_FORCE_RELOAD(x)
 #endif
 
+/* SSE2 is guaranteed available on all x86-64 targets */
+#if defined(__SSE2__) || defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#include <emmintrin.h>
+#define MS_HAS_SSE2 1
+#else
+#define MS_HAS_SSE2 0
+#endif
+
 #ifdef __GNUC__
 #define ms_popcount(i) __builtin_popcountll(i)
+#define ms_ctz32(i) __builtin_ctz(i)
 #else
+static int
+ms_ctz32(uint32_t i) {
+    static const int debruijn[32] = {
+        0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8,
+        31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9
+    };
+    return debruijn[((uint32_t)(i & -(int32_t)i) * 0x077CB531u) >> 27];
+}
 static int
 ms_popcount(uint64_t i) {                            \
     i = i - ((i >> 1) & 0x5555555555555555);  // pairs
@@ -14246,6 +14263,37 @@ json_encode_float_as_str(EncoderState *self, PyObject *obj) {
     return 0;
 }
 
+#if MS_HAS_SSE2
+/* Return a 16-bit mask of all bytes that are `"`, `\`, or a control
+ * character (< 0x20). This matches both the set of characters requiring
+ * escapes when encoding, and the set of "special" characters when decoding
+ * (`char_types[c] < 0`). */
+static MS_INLINE uint32_t
+json_special_mask16(const unsigned char *p) {
+    __m128i x = _mm_loadu_si128((const __m128i *)p);
+    __m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+    __m128i backslash = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+    /* x <= 0x1F (unsigned) */
+    __m128i ctrl = _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(0x1F)), x);
+    __m128i m = _mm_or_si128(_mm_or_si128(quote, backslash), ctrl);
+    return (uint32_t)_mm_movemask_epi8(m);
+}
+
+/* Return a 16-bit mask of all bytes that are `"`, `\`, a control character
+ * (< 0x20), or non-ascii (>= 0x80). This matches `char_types[c] != 0`. */
+static MS_INLINE uint32_t
+json_special_or_nonascii_mask16(const unsigned char *p) {
+    __m128i x = _mm_loadu_si128((const __m128i *)p);
+    __m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+    __m128i backslash = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+    /* x <= 0x1F (unsigned) */
+    __m128i ctrl = _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(0x1F)), x);
+    /* The high bit of each byte in x flags non-ascii in the movemask */
+    __m128i m = _mm_or_si128(_mm_or_si128(quote, backslash), _mm_or_si128(ctrl, x));
+    return (uint32_t)_mm_movemask_epi8(m);
+}
+#endif
+
 /* A table of escape characters to use for each byte (0 if no escape needed) */
 static const char escape_table[256] = {
     'u', 'u', 'u', 'u', 'u', 'u', 'u', 'u', 'b', 't', 'n', 'u', 'f', 'r', 'u', 'u',
@@ -14271,7 +14319,16 @@ json_str_requires_escaping(PyObject *obj) {
     Py_ssize_t i, len;
     const char* buf = unicode_str_and_size(obj, &len);
     if (buf == NULL) return -1;
-    for (i = 0; i < len; i++) {
+    i = 0;
+#if MS_HAS_SSE2
+    while (len - i >= 16) {
+        if (MS_UNLIKELY(json_special_mask16((const unsigned char *)(buf + i)) != 0)) {
+            return 1;
+        }
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
         char escape = escape_table[(uint8_t)buf[i]];
         if (escape != 0) {
             return 1;
@@ -14307,6 +14364,22 @@ noescape:
         memcpy(out, src, 8);
         out += 8;
         src += 8;
+#if MS_HAS_SSE2
+        /* The first 8-byte block was clean, switch to 16-byte blocks */
+        while (src_end - src >= 16) {
+            uint32_t mask = json_special_mask16((const unsigned char *)src);
+            if (MS_UNLIKELY(mask != 0)) {
+                int n = ms_ctz32(mask);
+                memcpy(out, src, n);
+                out += n;
+                src += n;
+                goto escape;
+            }
+            _mm_storeu_si128((__m128i *)out, _mm_loadu_si128((const __m128i *)src));
+            out += 16;
+            src += 16;
+        }
+#endif
     }
 
     while (MS_LIKELY(src_end > src)) {
@@ -17963,6 +18036,16 @@ json_decode_string_view(JSONDecoderState *self, char **out, bool *is_ascii) {
     unsigned char *start = self->input_pos;
 
     /* Loop until `"`, `\`, or a non-ascii character */
+#if MS_HAS_SSE2
+    while (self->input_end - self->input_pos >= 16) {
+        uint32_t mask = json_special_or_nonascii_mask16(self->input_pos);
+        if (MS_UNLIKELY(mask != 0)) {
+            self->input_pos += ms_ctz32(mask);
+            goto parse_ascii_end;
+        }
+        self->input_pos += 16;
+    }
+#endif
     while (self->input_end - self->input_pos >= 8) {
         repeat8(parse_ascii_pre);
         self->input_pos += 8;
@@ -17988,6 +18071,16 @@ parse_ascii_end:
     if (MS_UNLIKELY(*self->input_pos & 0x80)) {
         *is_ascii = false;
         /* Loop until `"` or `\` */
+#if MS_HAS_SSE2
+        while (self->input_end - self->input_pos >= 16) {
+            uint32_t mask = json_special_mask16(self->input_pos);
+            if (MS_UNLIKELY(mask != 0)) {
+                self->input_pos += ms_ctz32(mask);
+                goto parse_unicode_end;
+            }
+            self->input_pos += 16;
+        }
+#endif
         while (self->input_end - self->input_pos >= 8) {
             repeat8(parse_unicode_pre);
             self->input_pos += 8;
@@ -18020,6 +18113,16 @@ json_skip_string(JSONDecoderState *self) {
 
 parse_unicode:
     /* Loop until `"` or `\` */
+#if MS_HAS_SSE2
+    while (self->input_end - self->input_pos >= 16) {
+        uint32_t mask = json_special_mask16(self->input_pos);
+        if (MS_UNLIKELY(mask != 0)) {
+            self->input_pos += ms_ctz32(mask);
+            goto parse_unicode_end;
+        }
+        self->input_pos += 16;
+    }
+#endif
     while (self->input_end - self->input_pos >= 8) {
         repeat8(parse_unicode_pre);
         self->input_pos += 8;
